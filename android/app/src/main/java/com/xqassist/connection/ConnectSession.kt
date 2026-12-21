@@ -12,6 +12,7 @@ import com.xqassist.engine.UcciEngine
 import com.xqassist.overlay.OverlayService
 import com.xqassist.vision.BoardAutoDetector
 import com.xqassist.vision.BoardRect
+import com.xqassist.vision.BoardValidator
 import com.xqassist.vision.ChessboardReader
 import com.xqassist.vision.PieceFirstReader
 import com.xqassist.vision.TemplateBankLoader
@@ -32,7 +33,13 @@ import kotlinx.coroutines.withContext
 object ConnectSession {
 
     private const val TAG = "Connect"
-    private const val STABLE_HITS = 2
+    /** 多数投票窗口：最近 3 帧里同一局面出现 2 次即确认（A-B-A 不再清零重来） */
+    private const val VOTE_WINDOW = 3
+    private const val VOTE_NEED = 2
+    /** 与上一局面不合理跳变时，要求连续 3 帧一致才确认 */
+    private const val IMPLAUSIBLE_NEED = 3
+    /** YOLO 综合分低于此值时跑模板路交叉验证 */
+    private const val CROSS_CHECK_BELOW = 105
     private const val AUTO_COOLDOWN_MS = 900L
     private const val PREFS = "connect_session"
     private const val KEY_LEFT = "rect_left"
@@ -123,9 +130,13 @@ object ConnectSession {
     private var reader: ChessboardReader? = null
     private var appContext: Context? = null
 
-    private var pendingFen = ""
-    private var pendingHits = 0
+    private val voteWindow = ArrayDeque<String>()
+    private var consecutiveFen = ""
+    private var consecutiveHits = 0
+    /** 上次自动走子后的局面（只存棋盘部分，不含行棋方） */
     private var lastAutoFen = ""
+    /** 上次自动走子前的局面，用于检测点子未生效 */
+    private var lastAutoPreFen = ""
     private var lastAutoAt = 0L
 
     @Volatile
@@ -197,9 +208,9 @@ object ConnectSession {
             publish("屏幕识别未开，请回助手授权", State.ERROR)
             return
         }
-        pendingFen = ""
-        pendingHits = 0
+        resetVotes()
         lastAutoFen = ""
+        lastAutoPreFen = ""
         lastRecognizedOk = false
         lastRecognizedSummary = ""
         isRunning = true
@@ -216,11 +227,40 @@ object ConnectSession {
         isRunning = false
         loopJob?.cancel()
         loopJob = null
-        pendingFen = ""
-        pendingHits = 0
+        resetVotes()
         lastRecognizedOk = false
         lastRecognizedSummary = ""
         publish("连线分析已停止", State.IDLE)
+    }
+
+    private fun resetVotes() {
+        voteWindow.clear()
+        consecutiveFen = ""
+        consecutiveHits = 0
+    }
+
+    /** FEN 的棋盘部分（投票与比对不看行棋方，行棋方由局面变化推断） */
+    private fun boardKey(fen: String): String = fen.trim().split(Regex("\\s+")).firstOrNull() ?: ""
+
+    /**
+     * 自己自动走子后，把确认局面同步推进到走子后：
+     * 下一帧识别只需与「对方走了一步」比对，行棋方也随之翻转，
+     * 避免两步合并成不合理跳变、被迫多等几帧。
+     */
+    private fun noteOwnMove(board: Position, iccs: String) {
+        val next = board.copy()
+        try {
+            next.applyIccs(iccs)
+        } catch (t: Throwable) {
+            Log.w(TAG, "noteOwnMove failed: $iccs", t)
+            return
+        }
+        lastBoard = next
+        sideToMove = if (sideToMove == "w") "b" else "w"
+        lastAutoPreFen = boardKey(board.toFen())
+        lastAutoFen = boardKey(next.toFen())
+        lastAutoAt = System.currentTimeMillis()
+        resetVotes()
     }
 
     /** 手动出招：用当前分析结果点子 */
@@ -249,8 +289,12 @@ object ConnectSession {
             lastResult = result
             val ok = autoPlay(iccs, rect)
             if (ok) {
-                lastAutoFen = fen
-                lastAutoAt = System.currentTimeMillis()
+                val board = lastBoard
+                if (board != null && boardKey(board.toFen()) == boardKey(fen)) {
+                    noteOwnMove(board, iccs)
+                } else {
+                    lastAutoAt = System.currentTimeMillis()
+                }
                 publish("已出子 ${iccs}", State.AUTO_PLAYING, fen = fen, result = result)
             }
             withContext(Dispatchers.Main) { onDone?.invoke(ok) }
@@ -283,20 +327,30 @@ object ConnectSession {
         }
 
         val started = System.currentTimeMillis()
-        // 0.2.97: 双路识别——YOLO 与模板/峰值法各跑一次，取更优（YOLO 0 子不再直接失败）
+        // 双路识别：YOLO 先行，局面干净且与上一局面连续时直接采用；
+        // 可疑（合法性扣分 / 不合理跳变 / 低置信）时跑模板路交叉验证，
+        // 按综合分（合法性 + 置信度 + 连续性）择优，不再按子数择优——
+        // 多认出假子的错误局面子数反而更多。
+        var prevBoard = lastBoard
         val recognized = withContext(Dispatchers.IO) {
             val yolo: RecognizeResult = if (yoloOk) {
                 runCatching { recognizeByYolo(frame) }
                     .getOrElse { RecognizeResult.Fail("YOLO 异常：" + it.message) }
             } else RecognizeResult.Fail("YOLO 未就绪")
-            if (yolo is RecognizeResult.Ok && boardQuality(yolo.board) >= 8) {
+            val yoloScore = if (yolo is RecognizeResult.Ok) {
+                BoardValidator.combinedScore(yolo.board, prevBoard, yolo.avgConf)
+            } else Int.MIN_VALUE
+            if (yolo is RecognizeResult.Ok && yoloScore >= CROSS_CHECK_BELOW) {
                 yolo
             } else {
                 val tpl: RecognizeResult = runCatching { recognizeByTemplate(frame, rd) }
                     .getOrElse { RecognizeResult.Fail("模板识别异常：" + it.message) }
                 when {
-                    tpl is RecognizeResult.Ok && yolo is RecognizeResult.Ok ->
-                        if (boardQuality(tpl.board) >= boardQuality(yolo.board)) tpl else yolo
+                    tpl is RecognizeResult.Ok && yolo is RecognizeResult.Ok -> {
+                        val tplScore = BoardValidator.combinedScore(tpl.board, prevBoard, tpl.avgConf)
+                        Log.i(TAG, "cross-check yolo=$yoloScore tpl=$tplScore")
+                        if (tplScore > yoloScore) tpl else yolo
+                    }
                     tpl is RecognizeResult.Ok -> tpl
                     yolo is RecognizeResult.Ok -> yolo
                     else -> tpl
@@ -349,34 +403,87 @@ object ConnectSession {
         }
         emptyBoardTicks = 0
 
-        val boardFen = boardFenWithSide(board)
-        if (boardFen == lastAutoFen && System.currentTimeMillis() - lastAutoAt < AUTO_COOLDOWN_MS * 2) {
+        // 验收：合法性 + 与上一确认局面的连续性
+        val report = BoardValidator.validate(board)
+        var transition = BoardValidator.transition(prevBoard, board)
+        val key = boardKey(board.toFen())
+        // 自己刚走完、对方还没动：等对方走子，绝不能把对方局面当自己的分析/自动走
+        if (key == lastAutoFen && lastAutoFen.isNotBlank()) {
             publish("等待对方走子…", State.PAUSED)
             return
         }
-        if (boardFen != pendingFen) {
-            pendingFen = boardFen
-            pendingHits = 1
+        // 点子未生效：过了冷却期画面还是走子前局面，回滚确认局面重新分析
+        if (key == lastAutoPreFen && lastAutoPreFen.isNotBlank() &&
+            System.currentTimeMillis() - lastAutoAt > AUTO_COOLDOWN_MS * 3
+        ) {
+            Log.w(TAG, "auto move did not take effect, reverting")
+            lastBoard = board
+            prevBoard = board
+            sideToMove = if (sideToMove == "w") "b" else "w"
+            lastAutoFen = ""
+            lastAutoPreFen = ""
+            lastResult = EngineResult()
+            transition = BoardValidator.transition(prevBoard, board)
+            publish("出子未生效，重新分析…", State.RECOGNIZING)
+        }
+        // 硬伤局面（缺将、子数严重超限等）不进入投票，等下一帧
+        if (report.hardInvalid && autoMoveOn) {
             publish(
-                "识别中…（校验 " + pendingHits + "/" + STABLE_HITS + " · " + pieceCount + "子 · yolo=" +
-                    (if (yoloOk) "on" else "off") +
-                    (if (YoloDetector.lastCount >= 0) "(" + YoloDetector.lastCount + ")" else "(?)") +
-                    " · rect=" + (boardRect?.let { it.left.toString() + "," + it.top.toString() } ?: "-") +
-                    " · " + elapsed + "ms）",
-                State.RECOGNIZING
+                "局面可疑（${report.issues.firstOrNull() ?: "合法性不足"}），等待下一帧…",
+                State.RECOGNIZING,
             )
             return
         }
-        pendingHits++
-        if (pendingHits < STABLE_HITS) {
-            publish("识别中…（校验 $pendingHits/$STABLE_HITS · ${pieceCount}子）", State.RECOGNIZING)
-            return
-        }
 
+        // 确认规则：
+        // - 与确认局面相同，或只差一步合法走法且局面干净：立即确认（快）
+        // - 一般情况：最近 3 帧多数投票（A-B-A 也能确认 A）
+        // - 不合理跳变（差了多步 / 认错子痕迹）：连续 3 帧一致才确认（稳）
+        val fastConfirm = transition.kind == BoardValidator.TransitionKind.SAME ||
+            (transition.kind == BoardValidator.TransitionKind.ONE_MOVE && report.score >= 85 &&
+                (ok.avgConf < 0f || ok.avgConf >= 0.75f))
+        if (!fastConfirm) {
+            voteWindow.addLast(key)
+            while (voteWindow.size > VOTE_WINDOW) voteWindow.removeFirst()
+            if (key == consecutiveFen) consecutiveHits++ else {
+                consecutiveFen = key
+                consecutiveHits = 1
+            }
+            val votes = voteWindow.count { it == key }
+            val confirmed = if (transition.plausible) {
+                votes >= VOTE_NEED
+            } else {
+                consecutiveHits >= IMPLAUSIBLE_NEED
+            }
+            if (!confirmed) {
+                val needText = if (transition.plausible) {
+                    "校验 $votes/$VOTE_NEED"
+                } else {
+                    "局面跳变，校验 $consecutiveHits/$IMPLAUSIBLE_NEED"
+                }
+                publish(
+                    "识别中…（$needText · ${pieceCount}子 · ${ok.source}" +
+                        (if (report.issues.isNotEmpty()) " · ⚠${report.issues.first()}" else "") +
+                        " · ${elapsed}ms）",
+                    State.RECOGNIZING,
+                )
+                return
+            }
+        }
+        resetVotes()
+
+        // 行棋方自动推断：只差一步走法时，轮到走子方的对手；
+        // 不再依赖手动切换（手动切换仍可纠正首帧 / 新开局）
+        if (transition.kind == BoardValidator.TransitionKind.ONE_MOVE && transition.moverSide != null) {
+            sideToMove = if (transition.moverSide == "w") "b" else "w"
+        }
+        val boardFen = boardFenWithSide(board)
         lastBoard = board
         lastFen = boardFen
         lastRecognizedOk = true
         lastRecognizedSummary = summarizeBoard(board, elapsed) +
+            " · ${ok.source}" +
+            (if (report.issues.isNotEmpty()) " · ⚠${report.issues.joinToString("、")}" else "") +
             if (YoloDetector.isReady) " · ${YoloDetector.lastDetectSummary}" else ""
         Log.i(TAG, "ok pieces=$pieceCount fen=$boardFen")
 
@@ -427,8 +534,7 @@ object ConnectSession {
                 publish("开局库自动走子…", State.AUTO_PLAYING, fen = boardFen, board = board, result = lastResult)
                 val played = autoPlay(best.move, rect)
                 if (played) {
-                    lastAutoFen = boardFen
-                    lastAutoAt = System.currentTimeMillis()
+                    noteOwnMove(board, best.move)
                     Thread.sleep(500)
                     publish("已走 ${best.move}", State.AUTO_PLAYING, fen = boardFen, board = board, result = lastResult)
                 }
@@ -478,8 +584,7 @@ object ConnectSession {
             publish("自动走子…", State.AUTO_PLAYING, fen = boardFen, board = board, result = result)
             val played = autoPlay(result.bestmove, rect)
             if (played) {
-                lastAutoFen = boardFen
-                lastAutoAt = System.currentTimeMillis()
+                noteOwnMove(board, result.bestmove)
                 Thread.sleep(500)
                 publish("已走 ${result.bestmove}", State.AUTO_PLAYING, fen = boardFen, board = board, result = result)
             } else {
@@ -489,20 +594,36 @@ object ConnectSession {
     }
 
     private sealed class RecognizeResult {
-        data class Ok(val board: Position) : RecognizeResult()
+        /** avgConf = -1 表示未知（模板路） */
+        data class Ok(
+            val board: Position,
+            val source: String,
+            val avgConf: Float = -1f,
+        ) : RecognizeResult()
+
         data class Fail(val message: String) : RecognizeResult()
         data class NeedRect(val message: String) : RecognizeResult()
     }
 
-    /** 识别失败时清掉旧着法，避免悬浮窗一直显示上一步的「象四进六」 */
-    /** 识别失败/新局时清掉旧着法，避免悬浮窗一直显示上一步「象四进六」或误报绝杀 */
+    /**
+     * 识别失败时清掉旧着法，避免悬浮窗一直显示上一步的「象四进六」。
+     * 注意保留 lastBoard：它是连续性校验的参照，一帧失败不该把参照丢掉。
+     */
     fun clearStaleResult() {
         lastResult = EngineResult()
         lastFen = ""
-        lastBoard = null
         lastRecognizedOk = false
         lastHintMoves = emptyList()
         BookManager.clearHit()
+    }
+
+    /** 新开局时彻底重置连续性参照（与 clearStaleResult 不同，这个连 lastBoard 一起清） */
+    fun resetReference() {
+        lastBoard = null
+        lastAutoFen = ""
+        lastAutoPreFen = ""
+        resetVotes()
+        clearStaleResult()
     }
 
     private fun iccsToQuad(iccs: String): Quad? {
@@ -534,17 +655,29 @@ object ConnectSession {
         if (dets.isEmpty()) {
             return RecognizeResult.Fail("YOLO 0 子，请确认画面是棋盘")
         }
-        // 0.2.100: 棋盘框(classId=14, conf>0.7) → 细线网格 → 子心拟合
-        val outer = YoloDetector.findBoardRect(dets)
+        // 棋盘框(classId=14, conf>0.7) → 细线网格 → 子心拟合
+        val found = YoloDetector.findBoardRect(dets)
             ?: runCatching { com.xqassist.vision.LineGridLocator.locate(frame) }.getOrNull()
             ?: YoloDetector.outerFromPieces(dets)
             ?: return RecognizeResult.Fail("YOLO 无法定位棋盘(n=${dets.size})")
-        boardRect = outer
-        appContext?.let { savePrefs(it) }
-        val gridRaw = YoloDetector.toGrid(dets, outer)
-        val oriented = YoloDetector.orient(gridRaw)
-        screenFlipped = oriented !== gridRaw
-        return RecognizeResult.Ok(YoloDetector.gridToPosition(oriented))
+        // 棋盘框平滑锁定：与已有框接近时沿用旧框，格点归属不随每帧检测抖动；
+        // 偏移明显（换了画面/棋盘位置）才更新并落盘，避免每帧写存储
+        val existing = boardRect
+        val outer = if (existing != null && rectClose(existing, found)) {
+            existing
+        } else {
+            boardRect = found
+            appContext?.let { savePrefs(it) }
+            found
+        }
+        val gridResult = YoloDetector.toGridResult(dets, outer)
+        val oriented = YoloDetector.orient(gridResult.grid)
+        screenFlipped = oriented !== gridResult.grid
+        return RecognizeResult.Ok(
+            board = YoloDetector.gridToPosition(oriented),
+            source = "YOLO",
+            avgConf = gridResult.avgConf,
+        )
     }
 
     /** 回退：先找子再归格 + 宫位规则 */
@@ -581,7 +714,7 @@ object ConnectSession {
         if (pieceFirst != null) {
             val (pos, summary) = pieceFirst
             lastDetectNote = summary
-            return RecognizeResult.Ok(orientBoard(pos))
+            return RecognizeResult.Ok(orientBoard(pos), source = "模板")
         }
         val reader = rd ?: return RecognizeResult.Fail("识别器未就绪")
         val board = try {
@@ -590,7 +723,7 @@ object ConnectSession {
             Log.w(TAG, "readBoard failed", t)
             return RecognizeResult.Fail("识别失败：画面异常或棋盘范围不对")
         }
-        return RecognizeResult.Ok(orientBoard(board))
+        return RecognizeResult.Ok(orientBoard(board), source = "模板")
     }
 
     /** 红帅在上半区 → 黑方视角，整盘 180° 旋转，使 FEN 始终红方在底 */
@@ -619,12 +752,17 @@ object ConnectSession {
         return parts.joinToString(" ")
     }
 
-    /** 局面质量分：子数 + 将帅加成，用于双路择优（0.2.97）。 */
-    private fun boardQuality(board: Position): Int {
-        var q = countPieces(board)
-        if (hasKing(board, "w")) q += 6
-        if (hasKing(board, "b")) q += 6
-        return q
+    /** 两个棋盘框是否接近（中心偏移 < 框宽 3% 且尺寸差 < 5%） */
+    private fun rectClose(a: BoardRect, b: BoardRect): Boolean {
+        val aw = (a.right - a.left).coerceAtLeast(1)
+        val ah = (a.bottom - a.top).coerceAtLeast(1)
+        val bw = b.right - b.left
+        val bh = b.bottom - b.top
+        val centerDx = kotlin.math.abs((a.left + a.right) / 2 - (b.left + b.right) / 2)
+        val centerDy = kotlin.math.abs((a.top + a.bottom) / 2 - (b.top + b.bottom) / 2)
+        return centerDx < aw * 0.03f && centerDy < ah * 0.03f &&
+            kotlin.math.abs(aw - bw) < aw * 0.05f &&
+            kotlin.math.abs(ah - bh) < ah * 0.05f
     }
 
     private fun countPieces(board: Position): Int {
