@@ -8,12 +8,23 @@ import java.io.File
 
 /**
  * Pro YOLO（已导出 param+bin）封装。
- * 输出 22×8400：ch0-3=cx,cy,w,h（640 画布），ch4-18=15 类概率。
+ * 输出 22×8400：ch0-3=cx,cy,w,h（640 画布），ch4 起为类别概率。
+ *
+ * 模型原始类别表（2026-12-21 离线实测两套皮肤确认，见 tools/vision-test）：
+ *   0=车(红黑共用) 1=马(共用) 2=红相 3=红仕 4=红帅 5=炮(共用) 6=红兵
+ *   7=棋盘 8=黑象 9=黑士 10=黑将 11=黑卒 12=黑炮，13 及以上未使用。
+ * 旧代码误以为红 0-6 / 黑 7-13 / 棋盘 14，导致黑象黑炮被丢弃、
+ * 黑士黑将黑卒系统性认错、棋盘框永远找不到——这是认错子/漏子的主因。
+ * detectPieces 输出统一成 FEN 顺序：0-6 红 RNBAKCP，7-13 黑 rnbakcp，
+ * [BOARD_CLASS]=14 表示棋盘框。
  */
 object YoloDetector {
 
     private const val TAG = "Yolo"
+
+    /** 归一化后的棋盘框类别（模型原始类别为 7） */
     const val BOARD_CLASS = 14
+    private const val RAW_BOARD_CLASS = 7
 
     /** 每个 anchor 的浮点数：4 个框 + N 个类别 */
     private const val STRIDE = 22
@@ -109,8 +120,8 @@ object YoloDetector {
                 }
             }
             if (best < PIECE_MIN_SCORE || bestC < 0) continue
-            // 尺寸过滤只针对棋子：棋盘框自身就有几百像素，被筛掉后就拿不到原版那个 rect 了
-            if (bestC != BOARD_CLASS) {
+            // 尺寸过滤只针对棋子：棋盘框（原始类别 7）自身就有几百像素，必须豁免
+            if (bestC != RAW_BOARD_CLASS) {
                 val sz = minOf(bw, bh)
                 if (sz < 18f || sz > 90f) continue
             }
@@ -135,35 +146,30 @@ object YoloDetector {
     }
 
     /**
-     * Pro w2.j.g 颜色校正：
-     * - 跳过 classId ∈ {2,3,4,6,9,11,13,14}（模型已定色）
-     * - 采样棋子边缘像素判红/黑
-     * - 黑：classId+7；classId==10 且红：classId-7
+     * 原始类别 → FEN 顺序归一化（类别表见类注释）。
+     * 只有车(0)、马(1)、炮(5) 红黑共用类别，需要采样像素判红/黑；
+     * 其余类别模型已定色，直接映射。棋盘(7) 映射为 [BOARD_CLASS]。
      */
     private fun colorCorrect(bitmap: Bitmap, dets: List<Det>): List<Det> {
         val out = ArrayList<Det>(dets.size)
         for (d in dets) {
-            var cls = d.cls
-            when {
-                // 0..13 = 棋子；2/3/4/6、9/11/13 模型已定色，不动
-                cls in 0..13 -> {
-                    val colorDecided = cls == 2 || cls == 3 || cls == 4 || cls == 6 ||
-                        cls == 9 || cls == 11 || cls == 13
-                    if (!colorDecided) {
-                        val isRed = sampleIsRed(bitmap, d)
-                        if (cls == 10) {
-                            if (isRed) cls -= 7
-                        } else if (!isRed) {
-                            cls += 7
-                        }
-                    }
-                    if (cls in 0..13) out.add(d.copy(cls = cls))
-                }
-                // 14 = 棋盘，原样保留给 findBoardRect
-                cls == BOARD_CLASS -> out.add(d)
-                // 15..17 原版全程未使用，丢弃（以前会被当成棋盘，污染 rect）
-                else -> Unit
+            val canon: Int? = when (d.cls) {
+                RAW_BOARD_CLASS -> BOARD_CLASS
+                0 -> if (sampleIsRed(bitmap, d)) 0 else 7    // 车 R/r
+                1 -> if (sampleIsRed(bitmap, d)) 1 else 8    // 马 N/n
+                5 -> if (sampleIsRed(bitmap, d)) 5 else 12   // 炮 C/c
+                2 -> 2    // 红相 B
+                3 -> 3    // 红仕 A
+                4 -> 4    // 红帅 K
+                6 -> 6    // 红兵 P
+                8 -> 9    // 黑象 b
+                9 -> 10   // 黑士 a
+                10 -> 11  // 黑将 k
+                11 -> 13  // 黑卒 p
+                12 -> 12  // 黑炮 c
+                else -> null // 13 及以上未使用，丢弃
             }
+            if (canon != null) out.add(d.copy(cls = canon))
         }
         return out
     }
@@ -290,22 +296,24 @@ object YoloDetector {
     }
 
     /**
-     * Pro w2.j.b：优先用 classId==14（棋盘）检测框作为 rect。
-     * 返回 null 表示没检测到棋盘框，需 fallback 到 outerFromPieces。
+     * 用棋盘检测框推导棋盘外框。注意模型框 ≈ 网格交叉点范围，
+     * 不是下游约定的 10×11 外框，离线实测需绕中心外扩 1.2 倍才对齐。
+     * 返回 null 表示没检测到棋盘框，需 fallback 到网格定位 / 子心拟合。
      */
     fun findBoardRect(dets: List<Det>, minScore: Float = 0.7f): BoardRect? {
-        // 取置信度最高的棋盘框，并校验宽高比（外框约定 10:11 ≈ 0.91）；
-        // 旧版倒序扫描实际选中的是置信度最低的候选，框容易飘
+        // 取置信度最高的棋盘框，并校验宽高比（网格范围 8:9 ≈ 0.89）
         val best = dets
             .filter { it.cls == BOARD_CLASS && it.score > minScore && it.w > 50f && it.h > 50f }
             .filter { val ratio = it.w / it.h; ratio in 0.72f..1.12f }
             .maxByOrNull { it.score }
             ?: return null
+        val hw = best.w * 1.2f / 2f
+        val hh = best.h * 1.2f / 2f
         return BoardRect(
-            left = (best.cx - best.w / 2f).toInt(),
-            top = (best.cy - best.h / 2f).toInt(),
-            right = (best.cx + best.w / 2f).toInt(),
-            bottom = (best.cy + best.h / 2f).toInt(),
+            left = (best.cx - hw).toInt(),
+            top = (best.cy - hh).toInt(),
+            right = (best.cx + hw).toInt(),
+            bottom = (best.cy + hh).toInt(),
         )
     }
 

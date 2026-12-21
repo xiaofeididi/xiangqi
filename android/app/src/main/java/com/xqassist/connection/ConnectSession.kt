@@ -655,9 +655,9 @@ object ConnectSession {
         if (dets.isEmpty()) {
             return RecognizeResult.Fail("YOLO 0 子，请确认画面是棋盘")
         }
-        // 棋盘框(classId=14, conf>0.7) → 细线网格 → 子心拟合
-        val found = YoloDetector.findBoardRect(dets)
-            ?: runCatching { com.xqassist.vision.LineGridLocator.locate(frame) }.getOrNull()
+        // 细线网格（真机截图实测最准）→ YOLO 棋盘框外扩 → 子心拟合
+        val found = runCatching { com.xqassist.vision.LineGridLocator.locate(frame) }.getOrNull()
+            ?: YoloDetector.findBoardRect(dets)
             ?: YoloDetector.outerFromPieces(dets)
             ?: return RecognizeResult.Fail("YOLO 无法定位棋盘(n=${dets.size})")
         // 棋盘框平滑锁定：与已有框接近时沿用旧框，格点归属不随每帧检测抖动；
