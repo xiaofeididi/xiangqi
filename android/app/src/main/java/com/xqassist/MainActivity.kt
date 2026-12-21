@@ -1618,7 +1618,7 @@ class MainActivity : AppCompatActivity() {
         engineSides.clear()
         positionToken++
         lastResult = EngineResult()
-        ConnectSession.clearStaleResult()
+        ConnectSession.resetReference()
         BookManager.clearHit()
         statusMessage = "新局开始，红方先行"
         afterMoveChanged("新局")

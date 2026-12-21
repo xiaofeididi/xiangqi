@@ -244,6 +244,12 @@ object YoloDetector {
             9 - Math.round(kotlin.math.abs(cy - last) / cellH)
         }
         if (rank !in 0..9 || file !in 0..8) return null
+        // 距离过滤：检测中心离格心太远（走子动画中间帧、盘外图标误检）直接丢弃，
+        // 不再硬塞进最近的格子——那是认错子的常见来源
+        val gridCx = centerX + (file - 4) * cellW
+        val gridCy = if (rank <= 4) first + rank * cellH else last - (9 - rank) * cellH
+        if (kotlin.math.abs(cx - gridCx) > cellW * 0.45f) return null
+        if (kotlin.math.abs(cy - gridCy) > cellH * 0.45f) return null
         return rank to file
     }
 
@@ -288,23 +294,30 @@ object YoloDetector {
      * 返回 null 表示没检测到棋盘框，需 fallback 到 outerFromPieces。
      */
     fun findBoardRect(dets: List<Det>, minScore: Float = 0.7f): BoardRect? {
-        // 从后往前扫，和 Pro 一致
-        for (i in dets.indices.reversed()) {
-            val d = dets[i]
-            if (d.cls == BOARD_CLASS && d.score > minScore) {
-                val x1 = (d.cx - d.w / 2f).toInt()
-                val y1 = (d.cy - d.h / 2f).toInt()
-                val x2 = (d.cx + d.w / 2f).toInt()
-                val y2 = (d.cy + d.h / 2f).toInt()
-                if (x2 - x1 > 50 && y2 - y1 > 50) {
-                    return BoardRect(left = x1, top = y1, right = x2, bottom = y2)
-                }
-            }
-        }
-        return null
+        // 取置信度最高的棋盘框，并校验宽高比（外框约定 10:11 ≈ 0.91）；
+        // 旧版倒序扫描实际选中的是置信度最低的候选，框容易飘
+        val best = dets
+            .filter { it.cls == BOARD_CLASS && it.score > minScore && it.w > 50f && it.h > 50f }
+            .filter { val ratio = it.w / it.h; ratio in 0.72f..1.12f }
+            .maxByOrNull { it.score }
+            ?: return null
+        return BoardRect(
+            left = (best.cx - best.w / 2f).toInt(),
+            top = (best.cy - best.h / 2f).toInt(),
+            right = (best.cx + best.w / 2f).toInt(),
+            bottom = (best.cy + best.h / 2f).toInt(),
+        )
     }
 
-    fun toGrid(dets: List<Det>, outer: BoardRect): Array<IntArray> {
+    /** 格点结果 + 置信度统计，供双路择优与可疑局面判定 */
+    data class GridResult(
+        val grid: Array<IntArray>,
+        val avgConf: Float,
+        val minConf: Float,
+        val lowConfCount: Int,
+    )
+
+    fun toGridResult(dets: List<Det>, outer: BoardRect): GridResult {
         val grid = Array(10) { IntArray(9) { -1 } }
         val conf = Array(10) { FloatArray(9) { -1f } }
         for (d in dets) {
@@ -316,8 +329,30 @@ object YoloDetector {
                 conf[rank][file] = d.score
             }
         }
-        return grid
+        var sum = 0f
+        var n = 0
+        var min = 1f
+        var low = 0
+        for (r in 0 until 10) {
+            for (f in 0 until 9) {
+                if (grid[r][f] < 0) continue
+                val c = conf[r][f]
+                sum += c
+                n++
+                if (c < min) min = c
+                if (c < 0.65f) low++
+            }
+        }
+        return GridResult(
+            grid = grid,
+            avgConf = if (n > 0) sum / n else 0f,
+            minConf = if (n > 0) min else 0f,
+            lowConfCount = low,
+        )
     }
+
+    fun toGrid(dets: List<Det>, outer: BoardRect): Array<IntArray> =
+        toGridResult(dets, outer).grid
 
     private val FEN_CHARS = charArrayOf('R', 'N', 'B', 'A', 'K', 'C', 'P', 'r', 'n', 'b', 'a', 'k', 'c', 'p')
 
