@@ -11,8 +11,8 @@ android {
         applicationId = "com.xqassist"
         minSdk = 26
         targetSdk = 28
-        versionCode = 102
-        versionName = "0.2.102"
+        versionCode = 103
+        versionName = "0.2.103"
         ndk {
             abiFilters.add("arm64-v8a")
         }
