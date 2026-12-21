@@ -39,7 +39,7 @@ object ConnectSession {
     /** 与上一局面不合理跳变时，要求连续 3 帧一致才确认 */
     private const val IMPLAUSIBLE_NEED = 3
     /** YOLO 综合分低于此值时跑模板路交叉验证 */
-    private const val CROSS_CHECK_BELOW = 105
+    private const val CROSS_CHECK_BELOW = 100
     private const val AUTO_COOLDOWN_MS = 900L
     private const val PREFS = "connect_session"
     private const val KEY_LEFT = "rect_left"
@@ -50,9 +50,9 @@ object ConnectSession {
     private const val KEY_AUTO = "auto_move"
     private const val KEY_INTERVAL = "interval_ms"
 
-    /** 棋盘 rect 约定版本：2 = 外框（宽 10 格、高 11 格）。旧版存的是交叉点范围，不兼容 */
+    /** 棋盘 rect 约定版本：2 = 外框（宽 10 格、高 11 格）；3 = 0.2.103 起作废旧存框重新定位 */
     private const val KEY_RECT_VER = "rect_ver"
-    private const val RECT_VER = 2
+    private const val RECT_VER = 3
 
     enum class State {
         IDLE, WAITING_FRAME, RECOGNIZING, ANALYZING, AUTO_PLAYING, PAUSED, ERROR
@@ -114,6 +114,11 @@ object ConnectSession {
 
     @Volatile
     var lastRecognizedSummary: String = ""
+        private set
+
+    /** 短诊断：识别来源 + 子数 + 合法性问题，进悬浮窗状态行，截图即可定位 */
+    @Volatile
+    var lastDiag: String = ""
         private set
 
     /** 迷你棋盘箭头：引擎 PV 前 2 步 */
@@ -481,6 +486,8 @@ object ConnectSession {
         lastBoard = board
         lastFen = boardFen
         lastRecognizedOk = true
+        lastDiag = "${ok.source} ${pieceCount}子" +
+            if (report.issues.isNotEmpty()) " ⚠${report.issues.first()}" else ""
         lastRecognizedSummary = summarizeBoard(board, elapsed) +
             " · ${ok.source}" +
             (if (report.issues.isNotEmpty()) " · ⚠${report.issues.joinToString("、")}" else "") +
@@ -497,7 +504,7 @@ object ConnectSession {
 
         // 同一 FEN 已有结果：直接复用，不再 YOLO/查库/引擎
         if (boardFen == lastResult.fen && lastResult.bestmove.isNotBlank()) {
-            publish("已正常识别 · 皮卡鱼:${resultText(lastResult)}", State.ANALYZING, fen = boardFen, board = board, result = lastResult)
+            publish("已正常识别 · 皮卡鱼:${resultText(lastResult)} · $lastDiag", State.ANALYZING, fen = boardFen, board = board, result = lastResult)
             return
         }
 
@@ -562,7 +569,7 @@ object ConnectSession {
                     lastResult = partial
                     lastHintMoves = pvToHints(partial, board)
                     publish(
-                        "已正常识别 · 皮卡鱼:${resultText(partial)}",
+                        "已正常识别 · 皮卡鱼:${resultText(partial)} · $lastDiag",
                         State.ANALYZING,
                         fen = boardFen,
                         board = board,
@@ -577,7 +584,7 @@ object ConnectSession {
         }
         lastResult = result
         lastHintMoves = pvToHints(result, board)
-        publish("已正常识别 · 皮卡鱼:${resultText(result)}", State.ANALYZING, fen = boardFen, board = board, result = result)
+        publish("已正常识别 · 皮卡鱼:${resultText(result)} · $lastDiag", State.ANALYZING, fen = boardFen, board = board, result = result)
 
         if (autoMoveOn && isRunning) {
             val rect = boardRect ?: return
@@ -655,9 +662,11 @@ object ConnectSession {
         if (dets.isEmpty()) {
             return RecognizeResult.Fail("YOLO 0 子，请确认画面是棋盘")
         }
-        // 细线网格（真机截图实测最准）→ YOLO 棋盘框外扩 → 子心拟合
-        val found = runCatching { com.xqassist.vision.LineGridLocator.locate(frame) }.getOrNull()
-            ?: YoloDetector.findBoardRect(dets)
+        // YOLO 棋盘框外扩（离线真图实测准确）→ 细线网格 → 子心拟合。
+        // 0.2.102 真机反馈识别错误而离线同图正确，差异就在定位路径：
+        // 网格定位在真机上可能给出偏移的框，故降为兜底。
+        val found = YoloDetector.findBoardRect(dets)
+            ?: runCatching { com.xqassist.vision.LineGridLocator.locate(frame) }.getOrNull()
             ?: YoloDetector.outerFromPieces(dets)
             ?: return RecognizeResult.Fail("YOLO 无法定位棋盘(n=${dets.size})")
         // 棋盘框平滑锁定：与已有框接近时沿用旧框，格点归属不随每帧检测抖动；
